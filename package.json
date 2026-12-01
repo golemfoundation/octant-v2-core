@@ -73,5 +73,9 @@
     "access": "restricted",
     "provenance": true,
     "registry": "https://npm.pkg.github.com"
+  },
+  "resolutions": {
+    "cross-spawn": "7.1.0",
+    "handlebars": "4.7.10"
   }
 }
