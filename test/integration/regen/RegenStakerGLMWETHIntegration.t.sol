@@ -39,6 +39,10 @@ contract RegenStakerGLMWETHIntegrationTest is Test {
     function setUp() public {
         vm.createSelectFork(vm.envString("TEST_RPC_URL"));
 
+        // The 0xA11CE key is public and its mainnet account carries an EIP-7702 delegation, which makes the
+        // signature checker take the ERC-1271 path. Clear the code so alice behaves as a plain EOA.
+        vm.etch(alice, "");
+
         earningPowerCalculator = new RegenEarningPowerCalculator(
             admin,
             IAddressSet(address(0)),
