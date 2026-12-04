@@ -102,6 +102,11 @@ abstract contract BatchScript is Script {
     bool private nonceCached;
     uint256 private proposedBatchCount;
 
+    // Dry-run mode (DRY_RUN=true): batches are built and simulated exactly as in a real run,
+    // but nothing is signed and nothing is sent to the Safe transaction service. No wallet
+    // variables and no --ffi are needed.
+    bool private dryRun;
+
     // Modifiers
 
     modifier isBatch(address safe_) {
@@ -147,6 +152,15 @@ abstract contract BatchScript is Script {
 
         // Store the provided safe address
         safe = safe_;
+
+        // Dry-run mode never signs or sends, so no wallet is loaded
+        dryRun = vm.envOr("DRY_RUN", false);
+        if (dryRun) {
+            sender = vm.envOr("SENDER", msg.sender);
+            console2.log("DRY RUN: nothing will be signed or sent to the Safe transaction service");
+            _;
+            return;
+        }
 
         // Load wallet information
         walletType = keccak256(abi.encodePacked(vm.envString("WALLET_TYPE")));
@@ -206,7 +220,7 @@ abstract contract BatchScript is Script {
     }
 
     // Simulate then send a single transaction to the Safe API. If `send_` is `false`,
-    // the transaction is only simulated.
+    // or the script runs in dry-run mode, the transaction is only simulated.
     function executeTransaction(
         address to_,
         uint256 value_,
@@ -216,6 +230,11 @@ abstract contract BatchScript is Script {
     ) internal returns (bytes memory result) {
         result = _simulateTransaction(to_, value_, data_, operation_);
 
+        if (dryRun) {
+            console2.log("DRY RUN: single Safe transaction simulated, not signed or sent. Target:", to_);
+            return result;
+        }
+
         if (send_) {
             Batch memory safeTx = _createSafeTx(safe, to_, value_, data_, operation_);
             safeTx = _signBatch(safe, safeTx);
@@ -224,15 +243,27 @@ abstract contract BatchScript is Script {
     }
 
     // Simulate then send the batch to the Safe API. If `send_` is `false`, the
-    // batch will only be simulated.
+    // batch will only be simulated. In dry-run mode (DRY_RUN=true) the batch is never
+    // signed or sent, whatever `send_` says; its Safe transaction is logged instead.
     function executeBatch(bool send_) internal {
         Batch memory batch = _createBatch(safe);
         // _simulateBatch(safe, batch);
+        if (dryRun) {
+            _logDryRunBatch(batch);
+            // Count the batch so sequential batches in one run still show consecutive nonces
+            proposedBatchCount++;
+            return;
+        }
         if (send_) {
             batch = _signBatch(safe, batch);
             _sendBatch(safe, batch);
             proposedBatchCount++;
         }
+    }
+
+    // True when the script runs with DRY_RUN=true. Only meaningful inside `isBatch`.
+    function _isDryRun() internal view returns (bool) {
+        return dryRun;
     }
 
     // Clears staged transactions so the script can build a subsequent Safe batch.
@@ -360,9 +391,25 @@ abstract contract BatchScript is Script {
         batch.txHash = _getTransactionHash(safe_, batch);
     }
 
+    function _logDryRunBatch(Batch memory batch_) private view {
+        console2.log("\nDRY RUN: batch built and simulated, NOT signed, NOT sent");
+        console2.log("  Safe:", safe);
+        console2.log("  To (MultiSendCallOnly, delegatecall):", batch_.to);
+        console2.log("  Inner transactions:", encodedTxns.length);
+        console2.log("  Calldata bytes:", batch_.data.length);
+        console2.log("  Safe nonce (on-chain; queued Safe transactions are not counted):", batch_.nonce);
+        console2.log("  Calldata hash:");
+        console2.logBytes32(keccak256(batch_.data));
+        console2.log("  Safe transaction hash at that nonce:");
+        console2.logBytes32(batch_.txHash);
+    }
+
     function _nextBatchNonce(address safe_) private returns (uint256) {
         if (!nonceCached) {
-            cachedBaseNonce = _getNonce(safe_);
+            // Dry runs read the nonce from the Safe contract so they need neither --ffi nor
+            // the Safe transaction service; a real run asks the service, which also counts
+            // transactions that are queued but not yet executed.
+            cachedBaseNonce = dryRun ? _getSafeNonceFromContract(safe_) : _getNonce(safe_);
             nonceCached = true;
         }
         return cachedBaseNonce + proposedBatchCount;

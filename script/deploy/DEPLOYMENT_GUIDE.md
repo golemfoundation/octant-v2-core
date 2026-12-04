@@ -84,6 +84,28 @@ forge script script/deploy/DeployAllStrategiesAndFactories.s.sol:DeployAllStrate
 
 **Important**: The `--ffi` flag is required for the forge-safe integration to work.
 
+#### Dry run (simulate without proposing)
+
+Every script built on `BatchScript` supports a dry-run mode. With `DRY_RUN=true` the batch
+is built and simulated against the RPC state exactly as in a real run (including each
+script's own assertions), but it is **not signed and not sent** to the Safe transaction
+service. The script logs, per batch, the target, the Safe nonce, the calldata hash and the
+Safe transaction hash so signers can compare them later with what the Safe UI shows.
+
+```bash
+export SAFE_ADDRESS=0x...
+export CHAIN=mainnet
+
+DRY_RUN=true forge script script/deploy/DeployAaveSparkLidoFactories.s.sol \
+  --rpc-url $ETH_RPC_URL
+```
+
+A dry run needs no `WALLET_TYPE`, `PRIVATE_KEY` or `MNEMONIC_INDEX`, and no `--ffi`. Because
+it does not call the Safe transaction service, it reads the Safe nonce from the contract:
+transactions that are queued but not yet executed are not counted, so the logged nonce and
+Safe transaction hash match the real proposal only when the Safe queue is empty. Always do a
+dry run before the real run.
+
 If `SAFE_ADDRESS` is not set, the script will prompt you to enter it.
 The script signs the Safe transaction once and submits it to the Safe transaction service. It does not execute the Safe transaction on-chain.
 

@@ -51,6 +51,14 @@ import { YieldDonatingTokenizedStrategy } from "src/strategies/yieldDonating/Yie
  *
  *      The factories embed Ethereum mainnet protocol addresses, so execution is restricted
  *      to chain id 1. Mainnet forks retain chain id 1 and remain supported for simulation.
+ *
+ *      Dry run: set DRY_RUN=true to build and simulate both batches, run every registry
+ *      assertion, and log the expected addresses, manifest hashes and Safe transaction
+ *      hashes WITHOUT signing or proposing anything. A dry run needs no wallet variables
+ *      and no --ffi:
+ *
+ *        DRY_RUN=true CHAIN=mainnet SAFE_ADDRESS=0x... forge script \
+ *          script/deploy/DeployAaveSparkLidoFactories.s.sol --rpc-url $ETH_RPC_URL
  */
 contract DeployAaveSparkLidoFactories is DeployedAddresses, BatchScript {
     bytes32 public constant OCTANT_REGISTRY_SALT = keccak256("OCTANT_REGISTRY_22072026");
@@ -501,6 +509,11 @@ contract DeployAaveSparkLidoFactories is DeployedAddresses, BatchScript {
         console.log("  (YSS + YDS active 1.1.0; legacy generations deprecated:", legacyKeys.length, ")");
         console.logBytes32(singletonManifestHash);
         console.log("Registry release label:", registryReleaseLabel);
+        if (_isDryRun()) {
+            console.log("\nDRY RUN: both batches were simulated only. Nothing was signed or sent to the Safe.");
+            console.log("==========================\n");
+            return;
+        }
         console.log("\nBoth batch transactions were sent to the Safe backend for signing.");
         console.log("Execute them in nonce order; batch 2's epoch guard reverts unless batch 1 executed first.");
         console.log("==========================\n");
