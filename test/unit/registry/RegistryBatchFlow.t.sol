@@ -5,6 +5,7 @@ import "forge-std/Test.sol";
 import { OctantRegistry } from "src/registry/OctantRegistry.sol";
 import { IOctantRegistry } from "src/interfaces/IOctantRegistry.sol";
 import { RegistryManifest } from "src/registry/RegistryManifest.sol";
+import { RegistryEpochGuard } from "script/helpers/RegistryEpochGuard.sol";
 import { LidoStrategyFactory } from "src/factories/LidoStrategyFactory.sol";
 import { RocketPoolStrategyFactory } from "src/factories/yieldSkimming/RocketPoolStrategyFactory.sol";
 import { YieldSkimmingTokenizedStrategy } from "src/strategies/yieldSkimming/YieldSkimmingTokenizedStrategy.sol";
@@ -36,6 +37,7 @@ contract RegistryBatchFlowTest is Test {
     bytes32 internal constant YD_SINGLETON_SALT = keccak256("OCTANT_YIELD_DONATING_STRATEGY_07082026");
     bytes32 internal constant YD_SINGLETON_KEY = "YIELD_DONATING_STRATEGY";
     bytes32 internal constant YD_LEGACY_KEY = "YIELD_DONATING_STRATEGY_V1";
+    bytes32 internal constant GUARD_SALT = keccak256("OCTANT_REGISTRY_EPOCH_GUARD_04122026");
 
     function setUp() public {
         safe = makeAddr("safe");
@@ -186,6 +188,89 @@ contract RegistryBatchFlowTest is Test {
         assertEq(uint8(legacy.status), uint8(IOctantRegistry.EntryStatus.DEPRECATED), "legacy should be deprecated");
         assertEq(legacy.compatibilityVersion, bytes32("1.0.0"), "legacy compat version mismatch");
         assertEq(registry.tryGetAddress(YD_LEGACY_KEY), address(0), "deprecated legacy must not resolve");
+    }
+
+    /// @dev Without the guard this is the silent failure mode: MultiSendCallOnly forwards
+    ///      publishBatch with a low-level call, which succeeds against an address without code.
+    function test_BatchFlow_PublishToUndeployedRegistrySucceedsSilently() public {
+        // Arrange: registry address precomputed but never deployed (batch 1 did not execute)
+        bytes memory registryInitCode = abi.encodePacked(type(OctantRegistry).creationCode, abi.encode(safe));
+        address registry = _computeCreate2AddressViaFactory(REGISTRY_SALT, keccak256(registryInitCode));
+        IOctantRegistry.Update[] memory updates = new IOctantRegistry.Update[](1);
+        updates[0] = _factoryUpdate(LIDO_KEY, address(this));
+
+        // Act: the same low-level call MultiSendCallOnly performs
+        vm.prank(safe);
+        (bool success, ) = registry.call(abi.encodeCall(IOctantRegistry.publishBatch, (1, updates, "1.3.0")));
+
+        // Assert: nothing reverted and nothing was published
+        assertTrue(success, "low-level call to an empty address succeeds");
+        assertEq(registry.code.length, 0, "registry must still be undeployed");
+    }
+
+    function test_BatchFlow_EpochGuardRevertsWhenRegistryNotDeployed() public {
+        // Arrange: batch 2's guard, with batch 1 never executed
+        bytes memory registryInitCode = abi.encodePacked(type(OctantRegistry).creationCode, abi.encode(safe));
+        address registry = _computeCreate2AddressViaFactory(REGISTRY_SALT, keccak256(registryInitCode));
+
+        // Act + Assert: the guard creation fails, so the CREATE2 call (and the batch) reverts
+        assertFalse(_tryDeployViaFactory(GUARD_SALT, _guardInitCode(registry, 1)), "guard must block batch 2");
+
+        vm.expectRevert(
+            abi.encodeWithSelector(RegistryEpochGuard.RegistryEpochGuard__RegistryNotDeployed.selector, registry)
+        );
+        new RegistryEpochGuard(IOctantRegistry(registry), 1);
+    }
+
+    function test_BatchFlow_EpochGuardRevertsOnUnexpectedEpoch() public {
+        // Arrange: registry deployed but still at epoch 0 (batch 1's publication missing)
+        bytes memory registryInitCode = abi.encodePacked(type(OctantRegistry).creationCode, abi.encode(safe));
+        address registry = _deployViaFactory(REGISTRY_SALT, registryInitCode);
+
+        // Act + Assert
+        assertFalse(_tryDeployViaFactory(GUARD_SALT, _guardInitCode(registry, 1)), "guard must reject epoch 0");
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                RegistryEpochGuard.RegistryEpochGuard__UnexpectedEpoch.selector,
+                uint64(1),
+                uint64(0)
+            )
+        );
+        new RegistryEpochGuard(IOctantRegistry(registry), 1);
+    }
+
+    function test_BatchFlow_EpochGuardPassesAtExpectedEpochAndLeavesNoCode() public {
+        // Arrange: batch 1 executed - registry deployed and at epoch 1
+        bytes memory registryInitCode = abi.encodePacked(type(OctantRegistry).creationCode, abi.encode(safe));
+        OctantRegistry registry = OctantRegistry(_deployViaFactory(REGISTRY_SALT, registryInitCode));
+        address deployedLido = _deployViaFactory(LIDO_SALT, type(LidoStrategyFactory).creationCode);
+        IOctantRegistry.Update[] memory batch1 = new IOctantRegistry.Update[](1);
+        batch1[0] = _factoryUpdate(LIDO_KEY, deployedLido);
+        vm.prank(safe);
+        registry.publishBatch(0, batch1, "1.3.0");
+
+        // Act
+        bytes memory guardInitCode = _guardInitCode(address(registry), 1);
+        address guard = _deployViaFactory(GUARD_SALT, guardInitCode);
+
+        // Assert: the guard passed at its precomputed address and left no runtime code
+        assertEq(
+            guard,
+            _computeCreate2AddressViaFactory(GUARD_SALT, keccak256(guardInitCode)),
+            "guard CREATE2 address mismatch"
+        );
+        assertEq(guard.code.length, 0, "guard must not leave code behind");
+        assertEq(registry.epoch(), 1, "guard must not change the registry");
+    }
+
+    function _guardInitCode(address registry, uint64 expectedEpoch) internal pure returns (bytes memory) {
+        return abi.encodePacked(type(RegistryEpochGuard).creationCode, abi.encode(registry, expectedEpoch));
+    }
+
+    function _tryDeployViaFactory(bytes32 salt, bytes memory creationCode) internal returns (bool success) {
+        vm.prank(safe);
+        (success, ) = CREATE2_FACTORY.call(abi.encodePacked(salt, creationCode));
     }
 
     function _factoryUpdate(bytes32 key, address addr) internal pure returns (IOctantRegistry.Update memory update) {

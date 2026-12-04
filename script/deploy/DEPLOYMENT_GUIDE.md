@@ -142,7 +142,16 @@ precomputed addresses right after the deploy calls. Use the `BatchScript` helper
   sequential Safe transactions (consecutive nonces, fetched once). Use this when a single
   transaction would exceed the EIP-7825 gas cap (16,777,216): split into multiple batches,
   each pairing its deployments with its own `publishBatch` at the next expected epoch, so
-  every batch stays internally atomic and out-of-order execution reverts on the epoch check.
+  every batch stays internally atomic.
+- `RegistryEpochGuard` (`script/helpers/RegistryEpochGuard.sol`) — every batch after the one
+  that deploys the registry MUST start with a CREATE2 deployment of this guard, encoded with
+  the registry address and the epoch the batch publishes from. `publishBatch`'s own
+  `expectedEpoch` check is not enough to order the batches: `MultiSendCallOnly` uses
+  low-level calls, and a call to a registry address that has no code yet succeeds without
+  doing anything. Without the guard, a later batch whose predecessor's Safe nonce was consumed
+  by another transaction (a rejection, a replacement) would deploy its contracts and publish
+  nothing. The guard reverts the whole Safe transaction instead, leaves no code behind, and
+  does not consume the Safe nonce.
 
 Deploy scripts must assert (against the simulated batch state, before proposing) that every
 deployed address resolves in the registry — see `_assertRegistrations()` in

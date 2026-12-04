@@ -4,6 +4,7 @@ pragma solidity ^0.8.25;
 import "forge-std/Script.sol";
 import { BatchScript } from "../helpers/BatchScript.sol";
 import { DeployedAddresses } from "../helpers/DeployedAddresses.sol";
+import { RegistryEpochGuard } from "../helpers/RegistryEpochGuard.sol";
 
 import { OctantRegistry } from "src/registry/OctantRegistry.sol";
 import { RegistryKeys } from "src/registry/RegistryKeys.sol";
@@ -40,8 +41,13 @@ import { YieldDonatingTokenizedStrategy } from "src/strategies/yieldDonating/Yie
  *        - Batch 2 (~8.6M): fresh 1.1.0 YieldSkimming (~20KB) and YieldDonating (~16KB)
  *          singletons + publishBatch epoch 1->2 (canonical singleton keys with
  *          compatibility "1.1.0", plus DEPRECATED flips for all 7 legacy entries)
- *      Batch 2's expectedEpoch=1 means it can only execute after batch 1 - out-of-order
- *      execution reverts. Both proposals are created in one script run.
+ *      Batch 2 opens with a RegistryEpochGuard (CREATE2, constructor-only, leaves no
+ *      code) that reverts unless the registry is deployed and sits at epoch 1, so batch 2
+ *      can only execute after batch 1. The guard is required: publishBatch's own
+ *      expectedEpoch check does not run when the registry has no code yet (a low-level
+ *      call to an empty address succeeds), which would otherwise let batch 2 deploy the
+ *      singletons and publish nothing if batch 1's nonce were consumed by another
+ *      transaction. Both proposals are created in one script run.
  *
  *      The factories embed Ethereum mainnet protocol addresses, so execution is restricted
  *      to chain id 1. Mainnet forks retain chain id 1 and remain supported for simulation.
@@ -54,6 +60,7 @@ contract DeployAaveSparkLidoFactories is DeployedAddresses, BatchScript {
     bytes32 public constant ROCKET_POOL_FACTORY_SALT = keccak256("ROCKET_POOL_STRATEGY_FACTORY_21072026");
     bytes32 public constant YIELD_SKIMMING_SINGLETON_SALT = keccak256("OCTANT_YIELD_SKIMMING_STRATEGY_07082026");
     bytes32 public constant YIELD_DONATING_SINGLETON_SALT = keccak256("OCTANT_YIELD_DONATING_STRATEGY_07082026");
+    bytes32 public constant SINGLETON_BATCH_GUARD_SALT = keccak256("OCTANT_REGISTRY_EPOCH_GUARD_04122026");
     uint64 internal constant INITIAL_REGISTRY_EPOCH = 0;
     uint64 internal constant SINGLETON_REGISTRY_EPOCH = INITIAL_REGISTRY_EPOCH + 1;
 
@@ -126,10 +133,12 @@ contract DeployAaveSparkLidoFactories is DeployedAddresses, BatchScript {
         _assertRegistrations();
         executeBatch(true);
 
-        // Safe transaction 2 (nonce n+1): fresh 1.1.0 singletons + epoch-2 publication.
-        // Internally atomic like batch 1; expectedEpoch = 1 makes it executable only
-        // after batch 1, so out-of-order execution reverts instead of corrupting state.
+        // Safe transaction 2 (nonce n+1): epoch guard + fresh 1.1.0 singletons + epoch-2
+        // publication. Internally atomic like batch 1; the leading guard makes it
+        // executable only after batch 1, even if batch 1's nonce is consumed by another
+        // transaction (rejection or replacement) and the registry was never deployed.
         _startNewBatch();
+        _addSingletonBatchGuard();
         _addSingletonDeployment();
         _addSingletonPublication();
         _assertSingletonRegistration();
@@ -350,6 +359,19 @@ contract DeployAaveSparkLidoFactories is DeployedAddresses, BatchScript {
         }
     }
 
+    /// @dev First item of batch 2: reverts the whole Safe transaction unless the registry
+    ///      exists and is at the epoch batch 2 publishes from. See RegistryEpochGuard.
+    function _addSingletonBatchGuard() internal {
+        _addCreate2Deployment(
+            SINGLETON_BATCH_GUARD_SALT,
+            abi.encodePacked(
+                type(RegistryEpochGuard).creationCode,
+                abi.encode(octantRegistry, SINGLETON_REGISTRY_EPOCH)
+            )
+        );
+        console.log("- RegistryEpochGuard: registry must be at epoch", SINGLETON_REGISTRY_EPOCH);
+    }
+
     function _addSingletonDeployment() internal {
         console.log("\n=== SECOND BATCH: YieldSkimming + YieldDonating singletons ===\n");
         _addCreate2Deployment(YIELD_SKIMMING_SINGLETON_SALT, type(YieldSkimmingTokenizedStrategy).creationCode);
@@ -480,7 +502,7 @@ contract DeployAaveSparkLidoFactories is DeployedAddresses, BatchScript {
         console.logBytes32(singletonManifestHash);
         console.log("Registry release label:", registryReleaseLabel);
         console.log("\nBoth batch transactions were sent to the Safe backend for signing.");
-        console.log("Execute them in nonce order; batch 2 reverts unless batch 1 executed first.");
+        console.log("Execute them in nonce order; batch 2's epoch guard reverts unless batch 1 executed first.");
         console.log("==========================\n");
     }
 }
